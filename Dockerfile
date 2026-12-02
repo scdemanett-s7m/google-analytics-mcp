@@ -24,7 +24,7 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY analytics_mcp/ ./analytics_mcp/
 
-RUN pip install --no-cache-dir . && \
+RUN pip install --no-cache-dir ".[firestore]" && \
     useradd --create-home --uid 10001 appuser
 
 USER appuser

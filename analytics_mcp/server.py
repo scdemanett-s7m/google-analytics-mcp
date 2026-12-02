@@ -27,6 +27,11 @@ from urllib.parse import urlparse
 
 import analytics_mcp.coordinator as coordinator
 from analytics_mcp.oauth import GoogleOAuthProvider, build_oauth_components
+from analytics_mcp.oauth_store import (
+    OAUTH_STORE_CHOICES,
+    OAUTH_STORE_MEMORY,
+    create_oauth_state_store,
+)
 import mcp.server
 from mcp.server.lowlevel import NotificationOptions
 from mcp.server.models import InitializationOptions
@@ -153,9 +158,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "ANALYTICS_MCP_ISSUER_URL (or http://<host>:<port> if unset)."
         ),
     )
+    parser.add_argument(
+        "--oauth-store",
+        default=None,
+        help=(
+            "Where the built-in OAuth server (--oauth) keeps MCP client "
+            "registrations and refresh tokens: 'memory' (default; lost on "
+            "every restart, so users must set up the connection again) or "
+            "'firestore' (survives restarts; requires the 'firestore' extra "
+            "and a Firestore database). Defaults to ANALYTICS_MCP_OAUTH_STORE."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.port is None:
         args.port = _default_port_from_env()
+    if args.oauth_store is None:
+        args.oauth_store = (
+            os.environ.get("ANALYTICS_MCP_OAUTH_STORE") or OAUTH_STORE_MEMORY
+        )
+    args.oauth_store = args.oauth_store.strip().lower()
+    # Unlike the boolean flags, an unrecognised value is fatal: falling back to
+    # 'memory' would silently bring back sign-ins that are lost on restart.
+    if args.oauth_store not in OAUTH_STORE_CHOICES:
+        parser.error(
+            f"invalid OAuth store {args.oauth_store!r} (from --oauth-store or "
+            "ANALYTICS_MCP_OAUTH_STORE); choose from "
+            f"{', '.join(OAUTH_STORE_CHOICES)}"
+        )
     return args
 
 
@@ -194,6 +223,7 @@ def build_http_app(args: argparse.Namespace):
             google_client_secret=client_secret,
             issuer_url=issuer_url,
             allow_write=args.allow_write,
+            state_store=create_oauth_state_store(args.oauth_store),
         )
         auth_settings, token_verifier, custom_routes = build_oauth_components(
             oauth_provider

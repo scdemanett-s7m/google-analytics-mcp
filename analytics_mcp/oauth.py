@@ -22,6 +22,7 @@ import time
 from typing import List, Optional, Tuple
 from urllib.parse import urlencode
 
+from analytics_mcp.oauth_store import OAuthStateStore
 from analytics_mcp.tools.client import get_required_scopes
 import httpx
 from mcp.server.auth.provider import (
@@ -102,6 +103,7 @@ class GoogleOAuthProvider(
         issuer_url: str,
         allow_write: bool = False,
         streamable_http_path: str = "/mcp",
+        state_store: Optional[OAuthStateStore] = None,
     ) -> None:
         if not google_client_id or not google_client_secret:
             raise ValueError(
@@ -116,6 +118,9 @@ class GoogleOAuthProvider(
         )
         self.callback_url = f"{self.issuer_url}{OAUTH_CALLBACK_PATH}"
         self.google_scopes = get_required_scopes(allow_write=allow_write)
+        # Optional durable storage so client registrations and refresh tokens
+        # survive a restart. Without it, all state lives in process memory.
+        self._state_store = state_store
 
         self._clients: OrderedDict[str, OAuthClientInformationFull] = (
             OrderedDict()
@@ -158,12 +163,22 @@ class GoogleOAuthProvider(
         self, client_id: str
     ) -> Optional[OAuthClientInformationFull]:
         """Retrieves registered MCP OAuth client information by client_id."""
-        return self._clients.get(client_id)
+        client_info = self._clients.get(client_id)
+        if client_info is None and self._state_store is not None:
+            client_info = await self._state_store.get_client(client_id)
+            if client_info is not None:
+                _bounded_set(self._clients, client_id, client_info)
+        return client_info
 
     async def register_client(
         self, client_info: OAuthClientInformationFull
     ) -> None:
-        """Registers a dynamic MCP OAuth client in memory."""
+        """Registers a dynamic MCP OAuth client in memory.
+
+        Registration is unauthenticated, so the client is only written to the
+        durable store once a Google sign-in completes for it (see
+        exchange_authorization_code).
+        """
         if not client_info.client_id:
             return
         _bounded_set(self._clients, client_info.client_id, client_info)
@@ -352,19 +367,24 @@ class GoogleOAuthProvider(
         )
 
         refresh_token_str = authorization_code.google_refresh_token
+        refresh_token_obj = None
         if refresh_token_str:
-            _bounded_set(
-                self._refresh_tokens,
-                refresh_token_str,
-                RefreshToken(
-                    token=refresh_token_str,
-                    client_id=client.client_id,
-                    scopes=scopes,
-                    resource=(
-                        authorization_code.resource or self.resource_server_url
-                    ),
+            refresh_token_obj = RefreshToken(
+                token=refresh_token_str,
+                client_id=client.client_id,
+                scopes=scopes,
+                resource=(
+                    authorization_code.resource or self.resource_server_url
                 ),
             )
+            _bounded_set(
+                self._refresh_tokens, refresh_token_str, refresh_token_obj
+            )
+
+        if self._state_store is not None:
+            await self._state_store.save_client(client)
+            if refresh_token_obj is not None:
+                await self._state_store.save_refresh_token(refresh_token_obj)
 
         return OAuthToken(
             access_token=access_token_str,
@@ -379,6 +399,10 @@ class GoogleOAuthProvider(
     ) -> Optional[RefreshToken]:
         """Loads a stored refresh token."""
         token_obj = self._refresh_tokens.get(refresh_token)
+        if token_obj is None and self._state_store is not None:
+            token_obj = await self._state_store.get_refresh_token(refresh_token)
+            if token_obj is not None:
+                _bounded_set(self._refresh_tokens, refresh_token, token_obj)
         if not token_obj or token_obj.client_id != client.client_id:
             return None
         return token_obj
@@ -420,6 +444,9 @@ class GoogleOAuthProvider(
             ) from exc
 
         if "error" in token_data or "access_token" not in token_data:
+            if token_data.get("error") == "invalid_grant":
+                # Google has revoked or expired this refresh token for good.
+                await self._forget_refresh_token(refresh_token.token)
             raise TokenError(
                 error="invalid_grant",
                 error_description=token_data.get(
@@ -454,19 +481,18 @@ class GoogleOAuthProvider(
             token_data.get("refresh_token") or refresh_token.token
         )
         if returned_refresh_token != refresh_token.token:
-            self._refresh_tokens.pop(refresh_token.token, None)
-            _bounded_set(
-                self._refresh_tokens,
-                returned_refresh_token,
-                RefreshToken(
-                    token=returned_refresh_token,
-                    client_id=client.client_id,
-                    scopes=refresh_token.scopes,
-                    resource=(
-                        refresh_token.resource or self.resource_server_url
-                    ),
-                ),
+            rotated_token_obj = RefreshToken(
+                token=returned_refresh_token,
+                client_id=client.client_id,
+                scopes=refresh_token.scopes,
+                resource=(refresh_token.resource or self.resource_server_url),
             )
+            _bounded_set(
+                self._refresh_tokens, returned_refresh_token, rotated_token_obj
+            )
+            if self._state_store is not None:
+                await self._state_store.save_refresh_token(rotated_token_obj)
+            await self._forget_refresh_token(refresh_token.token)
 
         return OAuthToken(
             access_token=access_token_str,
@@ -475,6 +501,12 @@ class GoogleOAuthProvider(
             scope=" ".join(effective_scopes),
             refresh_token=returned_refresh_token,
         )
+
+    async def _forget_refresh_token(self, token: str) -> None:
+        """Removes a refresh token from memory and from the durable store."""
+        self._refresh_tokens.pop(token, None)
+        if self._state_store is not None:
+            await self._state_store.delete_refresh_token(token)
 
     async def _introspect_google_token(
         self, token: str
@@ -531,7 +563,7 @@ class GoogleOAuthProvider(
         if isinstance(token, AccessToken):
             self._access_tokens.pop(token.token, None)
         elif isinstance(token, RefreshToken):
-            self._refresh_tokens.pop(token.token, None)
+            await self._forget_refresh_token(token.token)
 
         try:
             async with httpx.AsyncClient() as http_client:

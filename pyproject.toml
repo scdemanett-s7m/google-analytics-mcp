@@ -47,6 +47,8 @@ google-analytics-mcp = "analytics_mcp.server:run_server"
 
 [project.optional-dependencies]
 dev = ["black", "nox >=2026.2.9, <2027"]
+# Durable OAuth state for --oauth-store=firestore.
+firestore = ["google-cloud-firestore>=2.20,<3"]
 
 [build-system]
 requires = ["setuptools>=82.0.0", "wheel"]

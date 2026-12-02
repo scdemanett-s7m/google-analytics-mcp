@@ -224,9 +224,15 @@ pipx run analytics-mcp \
     --transport http --stateless-http --oauth --host 0.0.0.0 --port 8080
   ```
 
-  Note: The built-in `--oauth` provider stores dynamic client registrations,
-  pending authorization state, and refresh tokens in process memory (run as a
-  single instance or with sticky sessions; restarts require re-authentication).
+  Note: By default the built-in `--oauth` provider stores dynamic client
+  registrations, pending authorization state, and refresh tokens in process
+  memory (run as a single instance or with sticky sessions). A restart then
+  forgets every registered MCP client, and because clients keep using the
+  client ID they were issued, reconnecting fails with `Client ID '...' not
+  found` until the connection is deleted and created again. On platforms that
+  restart or scale to zero (such as Cloud Run), set `--oauth-store firestore`
+  to keep client registrations and refresh tokens across restarts; see
+  [Keep sign-ins across restarts](#keep-sign-ins-across-restarts-).
 
 ### Deploy with Docker & Google Cloud Run 🐳
 
@@ -242,6 +248,7 @@ variables:
 | `ANALYTICS_MCP_ALLOW_WRITE` | `--allow-write` | `false` | Enable tools that create or modify Google Analytics resources. |
 | `ANALYTICS_MCP_OAUTH` | `--oauth` | `false` | Enable the built-in MCP OAuth 2.1 Authorization Server. |
 | `ANALYTICS_MCP_ISSUER_URL` | `--issuer-url` | `http://<host>:<port>` | Public HTTPS base URL of the service when OAuth is enabled. |
+| `ANALYTICS_MCP_OAUTH_STORE` | `--oauth-store` | `memory` | Where the built-in OAuth server keeps client registrations and refresh tokens: `memory` or `firestore`. |
 | `GOOGLE_OAUTH_CLIENT_ID` | — | — | Google OAuth 2.0 Web Client ID (required when OAuth is enabled). |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | — | — | Google OAuth 2.0 Web Client Secret (inject via Secret Manager in production). |
 
@@ -295,6 +302,45 @@ variables:
     -e GOOGLE_OAUTH_CLIENT_SECRET="your-client-secret" \
     analytics-mcp
   ```
+
+#### Keep sign-ins across restarts 💾
+
+With `ANALYTICS_MCP_OAUTH_STORE=firestore`, MCP client registrations and
+refresh token ownership are saved in the project's default Firestore database,
+so users stay connected when Cloud Run restarts the service or scales it to
+zero. Notes on what is stored:
+
+- A client registration is saved only after a Google sign-in completes for it,
+  so unauthenticated calls to `/register` never write to the database.
+- Google refresh tokens are not stored. Each record is keyed by the token's
+  SHA-256 digest and holds only the MCP client ID, scopes, and resource.
+- Pending authorizations and authorization codes stay in memory, so keep
+  `--max-instances 1`.
+
+```shell
+# 1. Create the default Firestore database (once per project)
+gcloud services enable firestore.googleapis.com
+gcloud firestore databases create --location=nam5
+
+# 2. Let the Cloud Run service account read and write it
+PROJECT_ID=$(gcloud config get-value project)
+PROJECT_NUMBER=$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
+  --role="roles/datastore.user"
+
+# 3. Redeploy with the store enabled
+gcloud run deploy analytics-mcp \
+  --source . \
+  --region us-central1 \
+  --update-env-vars "ANALYTICS_MCP_OAUTH_STORE=firestore"
+```
+
+The server checks the database at startup and refuses to start if it is
+missing or not writable, so a misconfigured revision fails to deploy instead
+of silently losing sign-ins later. The provided `Dockerfile` installs the
+Firestore client library; elsewhere, install it with
+`pip install ".[firestore]"`.
 
 See the complete multi-tenant walkthrough and runnable ADK agent code in
 [`examples/multi_tenant_adk_agent/README.md`](examples/multi_tenant_adk_agent/README.md).
